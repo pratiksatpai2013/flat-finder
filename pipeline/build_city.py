@@ -21,9 +21,10 @@ import verified
 ROOT = pathlib.Path(__file__).parent
 OUT = ROOT / "out"
 WEB = ROOT.parent / "web" / "public" / "data"
-GENERIC = {"the", "of", "at", "in", "sector", "gurgaon", "gurugram", "residency", "residences", "homes",
-           "apartments", "apartment", "towers", "tower", "heights", "city", "phase", "park", "estate",
-           "floors", "society", "cghs", "group", "housing", "and", "by", "new", "greens", "green", "plaza"}
+GENERIC = {"the", "of", "at", "in", "sector", "gurgaon", "gurugram", "bangalore", "bengaluru", "mumbai",
+           "residency", "residences", "homes", "apartments", "apartment", "towers", "tower", "heights", "city",
+           "phase", "park", "estate", "floors", "society", "cghs", "group", "housing", "and", "by", "new",
+           "greens", "green", "plaza"}
 TOWER_H = 55.0  # visual default height (m) for generated apartment towers; shapes are not data
 
 
@@ -116,12 +117,17 @@ def match_area(project, area_grid):
 def dedupe(projects):
     """Merge listings with the same name tokens less than 400 m apart (phases, duplicates)."""
     kept = []
+    by_tokens = defaultdict(list)
     for p in projects:
-        for q in kept:
-            if tokens(p["name"]) == tokens(q["name"]) and tokens(p["name"]) and \
-                    geo.dist_m((p["lng"], p["lat"]), (q["lng"], q["lat"])) < 400:
-                q.setdefault("merged", []).append(p["url"])
-                break
+        tok = frozenset(tokens(p["name"]))
+        if tok:
+            for q in by_tokens[tok]:
+                if geo.dist_m((p["lng"], p["lat"]), (q["lng"], q["lat"])) < 400:
+                    q.setdefault("merged", []).append(p["url"])
+                    break
+            else:
+                kept.append(p)
+                by_tokens[tok].append(p)
         else:
             kept.append(p)
     return kept
@@ -155,11 +161,11 @@ def match_verified(v, projects, taken=()):
     return best
 
 
-def events_for(s):
+def events_for(s, city_name="Gurugram"):
     ev = []
     sid = s["id"]
     src = s.get("url")
-    ev.append({"sid": sid, "step": "Located on map", "finding": f"{s['locality'] or 'Gurgaon'} · {s['lat']:.4f}, {s['lng']:.4f}", "url": src})
+    ev.append({"sid": sid, "step": "Located on map", "finding": f"{s['locality'] or city_name} · {s['lat']:.4f}, {s['lng']:.4f}", "url": src})
     bits = [f"{int(s['towers'])} towers" if s.get("towers") else None, f"{int(s['units']):,} units" if s.get("units") else None,
             f"{s['acres']} acres" if s.get("acres") else None]
     if any(bits):
@@ -223,15 +229,18 @@ def shapes_for(s, area, bld_grid, sid_seed):
 
 
 def main(city="gurgaon"):
-    cfg = json.loads((ROOT.parent / "data" / "cities.json").read_text())[city]
+    cfg = json.loads((ROOT.parent / "data" / "cities.json").read_text(encoding="utf-8"))[city]
     out = OUT / city
-    raw = json.loads((out / "mb_projects.json").read_text())
-    located = [p for p in raw if p.get("lat") and p.get("lng") and 28.2 < p["lat"] < 28.7 and 76.7 < p["lng"] < 77.3]
+    raw = json.loads((out / "mb_projects.json").read_text(encoding="utf-8"))
+    s_lat, w_lng, n_lat, e_lng = cfg["bbox"]
+    pad = 0.15
+    located = [p for p in raw if p.get("lat") and p.get("lng")
+               and (s_lat - pad) < p["lat"] < (n_lat + pad) and (w_lng - pad) < p["lng"] < (e_lng + pad)]
     not_located = len(raw) - len(located)
     projects = dedupe(located)
-    areas = json.loads((out / "osm_areas.geojson").read_text())["features"]
+    areas = json.loads((out / "osm_areas.geojson").read_text(encoding="utf-8"))["features"]
     area_grid = Grid(areas, lambda a: geo.centroid(a["geometry"]["coordinates"][0]))
-    blds = json.loads((out / "osm_buildings.geojson").read_text())["features"]
+    blds = json.loads((out / "osm_buildings.geojson").read_text(encoding="utf-8"))["features"]
     for b in blds:
         b["_c"] = geo.centroid(b["geometry"]["coordinates"][0])
     bld_grid = Grid(blds, lambda b: b["_c"])
@@ -276,8 +285,8 @@ def main(city="gurgaon"):
 
     # bedroom sizes read from floor plan images: local OCR first (every printed size), Jev as a fallback and cross-check
     vdir = verified.ROOT / "data" / "verified"
-    ai_plans = json.loads((vdir / f"{city}-ai.json").read_text())["plans"] if (vdir / f"{city}-ai.json").exists() else {}
-    ocr_plans = json.loads((vdir / f"{city}-ocr.json").read_text())["plans"] if (vdir / f"{city}-ocr.json").exists() else {}
+    ai_plans = json.loads((vdir / f"{city}-ai.json").read_text(encoding="utf-8"))["plans"] if (vdir / f"{city}-ai.json").exists() else {}
+    ocr_plans = json.loads((vdir / f"{city}-ocr.json").read_text(encoding="utf-8"))["plans"] if (vdir / f"{city}-ocr.json").exists() else {}
     by_sid = {s["id"]: s for s in societies}
     for url in set(ai_plans) | set(ocr_plans):
         o, j = ocr_plans.get(url, {}), ai_plans.get(url, {})
@@ -306,7 +315,7 @@ def main(city="gurgaon"):
     # bedroom sizes OCR'd from builder brochure pages. A page can hold two unit plans side by side, so a
     # brochure reading is never "complete": a failing room still fails, passing rooms only make it "likely".
     br_file = vdir / f"{city}-brochures.json"
-    brochures = json.loads(br_file.read_text())["brochures"] if br_file.exists() else {}
+    brochures = json.loads(br_file.read_text(encoding="utf-8"))["brochures"] if br_file.exists() else {}
     for sid, b in brochures.items():
         s = by_sid.get(sid)
         if not s or s.get("verified") or b.get("status") != "read":
@@ -324,7 +333,7 @@ def main(city="gurgaon"):
 
     # bedroom sizes OCR'd from HRERA filings (approved building plans, floor plan drawings); same caution as brochures
     hr_file = vdir / f"{city}-hrera.json"
-    hrera = json.loads(hr_file.read_text())["societies"] if hr_file.exists() else {}
+    hrera = json.loads(hr_file.read_text(encoding="utf-8"))["societies"] if hr_file.exists() else {}
     for sid, h in hrera.items():
         s = by_sid.get(sid)
         if not s or s.get("verified"):
@@ -343,7 +352,7 @@ def main(city="gurgaon"):
 
     # floor plans found on other sites by the plan finder, then OCR'd (found_ocr.py)
     fd_file = vdir / f"{city}-found.json"
-    found = json.loads(fd_file.read_text())["societies"] if fd_file.exists() else {}
+    found = json.loads(fd_file.read_text(encoding="utf-8"))["societies"] if fd_file.exists() else {}
     for sid, reads in found.items():
         s = by_sid.get(sid)
         if not s or s.get("verified"):
@@ -371,7 +380,7 @@ def main(city="gurgaon"):
 
     # nearby places from OpenStreetMap
     pois_file = out / "osm_pois.json"
-    pois = json.loads(pois_file.read_text()) if pois_file.exists() else []
+    pois = json.loads(pois_file.read_text(encoding="utf-8")) if pois_file.exists() else []
     poi_grid = Grid(pois, lambda q: (q["lng"], q["lat"]))
     for s in societies:
         here = (s["lng"], s["lat"])
@@ -432,9 +441,14 @@ def main(city="gurgaon"):
         f, shape = shapes_for(s, area, bld_grid, i)
         s["shape"] = shape
         shapes.extend(f)
-        events.extend(events_for(s))
+        events.extend(events_for(s, cfg["name"]))
 
     WEB.mkdir(parents=True, exist_ok=True)
+    sources = ["Magicbricks project pages", "OpenStreetMap contributors"]
+    if hrera:
+        sources.append("HRERA Gurugram")
+    if ver or brochures or ai_plans or ocr_plans or found:
+        sources.append("Builder brochures (verified rows)")
     doc = {"city": {"id": city, "name": cfg["name"], "center": cfg["center"], "zoom": cfg["zoom"]},
             "price_model": model,
             "room_model": room_model,
@@ -442,13 +456,13 @@ def main(city="gurgaon"):
                        "ai_read": sum(1 for s in societies if s.get("ai_read")),
                        "for_sale": sum(s["sale_count"] or 0 for s in societies), "for_rent": sum(s["rent_count"] or 0 for s in societies),
                        "verified": sum(s["verified"] for s in societies)},
-            "sources": ["Magicbricks project pages", "OpenStreetMap contributors", "HRERA Gurugram", "Builder brochures (verified rows)"],
+            "sources": sources,
             "societies": societies, "events": events}
     details = {}
     for s in societies:  # heavy per-society text, loaded only when a card opens
         details[s["id"]] = {k: s.pop(k) for k in ("reviews", "description", "trend", "ratings", "images")}
-    (WEB / f"{city}.json").write_text(json.dumps(doc, separators=(",", ":")))
-    (WEB / f"{city}-details.json").write_text(json.dumps(details, separators=(",", ":")))
+    (WEB / f"{city}.json").write_text(json.dumps(doc, separators=(",", ":")), encoding="utf-8")
+    (WEB / f"{city}-details.json").write_text(json.dumps(details, separators=(",", ":")), encoding="utf-8")
     for s in societies:
         s.update(details[s["id"]])
     write_csv(WEB / f"{city}-societies.csv", WEB / f"{city}-units.csv", societies)
@@ -456,11 +470,11 @@ def main(city="gurgaon"):
         f["geometry"]["coordinates"] = [[[round(x, 5), round(y, 5)] for x, y in r] for r in f["geometry"]["coordinates"]]
         if "h" in f["properties"]:
             f["properties"]["h"] = round(f["properties"]["h"])
-    (WEB / f"{city}-shapes.geojson").write_text(json.dumps({"type": "FeatureCollection", "features": shapes}, separators=(",", ":")))
+    (WEB / f"{city}-shapes.geojson").write_text(json.dumps({"type": "FeatureCollection", "features": shapes}, separators=(",", ":")), encoding="utf-8")
     from collections import Counter
-    built = sorted(p.stem for p in WEB.glob("*.json") if p.stem != "cities")
-    all_cfg = json.loads((ROOT.parent / "data" / "cities.json").read_text())
-    (WEB / "cities.json").write_text(json.dumps({c: {"name": all_cfg[c]["name"]} for c in built if c in all_cfg}))
+    built = sorted(p.stem for p in WEB.glob("*.json") if p.stem != "cities" and not p.stem.endswith("-details"))
+    all_cfg = json.loads((ROOT.parent / "data" / "cities.json").read_text(encoding="utf-8"))
+    (WEB / "cities.json").write_text(json.dumps({c: {"name": all_cfg[c]["name"]} for c in built if c in all_cfg}), encoding="utf-8")
     print(doc["counts"], Counter(s["shape"] for s in societies), Counter(s["kind"] for s in societies), "features", len(shapes))
 
 
@@ -471,7 +485,7 @@ def write_csv(soc_path, unit_path, societies):
     for b in range(1, 6):
         cols += [f"buy_{b}bhk_median", f"buy_{b}bhk_estimate", f"rent_{b}bhk_median", f"rent_{b}bhk_estimate", f"{b}bhk_price_flag"]
     cols += ["rating", "rating_count", "review_count", "amenities", "verified", "smallest_bedroom_ft", "magicbricks_url", "google_maps_url"]
-    with open(soc_path, "w", newline="") as f:
+    with open(soc_path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(cols)
         for s in societies:
@@ -487,7 +501,7 @@ def write_csv(soc_path, unit_path, societies):
             row += [s["rating"], s["rating_count"], s["review_count"], "; ".join(s["amenities"]), s["verified"],
                     f"{smallest[0]:.2f} x {smallest[1]:.2f}" if smallest else None, s["url"], s["gmaps"]]
             w.writerow(row)
-    with open(unit_path, "w", newline="") as f:
+    with open(unit_path, "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["society_id", "society", "unit", "bhk", "super_sqft", "carpet_sqft", "listed_sqft", "bedrooms_ft", "all_bedrooms_read",
                     "ai_narrowest_bedroom_ft", "ai_every_bedroom_long_side_at_least_ft", "ai_every_bedroom_area_at_least_sqft", "confidence", "source", "page"])

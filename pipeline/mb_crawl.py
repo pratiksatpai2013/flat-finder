@@ -1,7 +1,7 @@
 """Polite, cached, resumable Magicbricks crawler.
 
-usage: python mb_crawl.py list <city>      # all list pages -> out/<city>/mb_index.json
-       python mb_crawl.py projects <city>  # every project page -> out/<city>/mb_projects.json
+usage: python mb_crawl.py list <city>           # all list pages -> out/<city>/mb_index.json
+       python mb_crawl.py projects <city> [n]  # up to n project pages -> out/<city>/mb_projects.json
 <city> is a key in data/cities.json (default gurgaon).
 """
 import gzip
@@ -17,7 +17,7 @@ import mb_parse
 ROOT = pathlib.Path(__file__).parent
 CACHE = ROOT / "cache" / "mb"
 OUT = ROOT / "out"
-CITIES = json.loads((ROOT.parent / "data" / "cities.json").read_text())
+CITIES = json.loads((ROOT.parent / "data" / "cities.json").read_text(encoding="utf-8"))
 CITY = next((a for a in sys.argv[1:] if a in CITIES), "gurgaon")
 CFG = CITIES[CITY]
 LIST_URL = "https://www.magicbricks.com/residential-projects-in-" + CFG["magicbricks"] + "-nprid/page-{}"
@@ -46,7 +46,9 @@ def fetch(url):
 
 def crawl_list():
     first = fetch(LIST_URL.format(1))
-    total = mb_parse.parse_total(first)
+    total = mb_parse.parse_total(first) if first else None
+    if not total:
+        raise RuntimeError(f"could not read totalCount from {LIST_URL.format(1)}")
     pages = -(-total // 20)
     projects = {}
     for n in range(1, pages + 1):
@@ -57,12 +59,14 @@ def crawl_list():
             projects[c["psmid"]] = mb_parse.card_to_project(c)
         print(f"list {n}/{pages}: {len(projects)} projects", flush=True)
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "mb_index.json").write_text(json.dumps(list(projects.values()), indent=0))
+    (OUT / "mb_index.json").write_text(json.dumps(list(projects.values()), indent=0), encoding="utf-8")
     print("total reported", total, "collected", len(projects))
 
 
-def crawl_projects():
-    index = json.loads((OUT / "mb_index.json").read_text())
+def crawl_projects(limit=None):
+    index = json.loads((OUT / "mb_index.json").read_text(encoding="utf-8"))
+    if limit:
+        index = index[:limit]
     from concurrent.futures import ThreadPoolExecutor
 
     def one(p):
@@ -80,8 +84,9 @@ def crawl_projects():
             out.append(merged)
             if i % 100 == 0 or i == len(index):
                 print(f"project {i}/{len(index)}", flush=True)
-                (OUT / "mb_projects.json").write_text(json.dumps(out, indent=0))
+                (OUT / "mb_projects.json").write_text(json.dumps(out, indent=0), encoding="utf-8")
 
 
 if __name__ == "__main__":
-    {"list": crawl_list, "projects": crawl_projects}[sys.argv[1]]()
+    limit = next((int(a) for a in sys.argv[2:] if a.isdigit()), None)
+    {"list": crawl_list, "projects": lambda: crawl_projects(limit)}[sys.argv[1]]()

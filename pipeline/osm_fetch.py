@@ -12,35 +12,82 @@ import urllib.request
 ROOT = pathlib.Path(__file__).parent
 CACHE = ROOT / "cache" / "osm"
 OUT = ROOT / "out"
-CITIES = json.loads((ROOT.parent / "data" / "cities.json").read_text())
+CITIES = json.loads((ROOT.parent / "data" / "cities.json").read_text(encoding="utf-8"))
 CITY = next((a for a in sys.argv[1:] if a in CITIES), "gurgaon")
 BBOX = tuple(CITIES[CITY]["bbox"])  # south, west, north, east
 OUT = OUT / CITY
 CACHE = CACHE / CITY
 MIRRORS = [
-    "https://maps.mail.ru/osm/tools/overpass/api/interpreter",
     "https://overpass-api.de/api/interpreter",
+    "https://lz4.overpass-api.de/api/interpreter",
+    "https://z.overpass-api.de/api/interpreter",
     "https://overpass.private.coffee/api/interpreter",
 ]
 
 
-def overpass(query, name):
+def overpass(query, name, rounds=2):
     CACHE.mkdir(parents=True, exist_ok=True)
     f = CACHE / f"{name}.json"
     if f.exists():
-        return json.loads(f.read_text())
+        return json.loads(f.read_text(encoding="utf-8"))
     body = urllib.parse.urlencode({"data": query}).encode()
-    for url in MIRRORS * 2:
+    for i, url in enumerate(MIRRORS * rounds):
         try:
             req = urllib.request.Request(url, data=body, headers={"User-Agent": "flat-finder/0.1"})
-            raw = urllib.request.urlopen(req, timeout=300).read()
+            raw = urllib.request.urlopen(req, timeout=150).read()
             data = json.loads(raw)
+            if "elements" not in data or ("remark" in data and "error" in str(data["remark"]).lower()):
+                raise ValueError(data.get("remark") or "missing elements")
             f.write_bytes(raw)
+            print(f"  fetched {name}: {len(data['elements'])} elements", flush=True)
+            time.sleep(6)
             return data
         except Exception as e:
             print("mirror failed", url, e, flush=True)
-            time.sleep(10)
-    raise SystemExit("all Overpass mirrors failed")
+            time.sleep(15 * (1 + i // len(MIRRORS)))
+    raise RuntimeError(f"all Overpass mirrors failed for {name}")
+
+
+def fetch_buildings_tile(ts, tw, tn, te, name):
+    """Fetch buildings for a tile, subdividing into quadrants if Overpass rejects/times out on dense areas."""
+    f = CACHE / f"{name}.json"
+    if f.exists():
+        return [json.loads(f.read_text(encoding="utf-8"))]
+    split_mark = CACHE / f"{name}.split"
+    if not split_mark.exists():
+        try:
+            data = overpass(f'[out:json][timeout:120];way["building"]({ts},{tw},{tn},{te});out geom;', name, rounds=2)
+            return [data]
+        except Exception as e:
+            if (tn - ts) <= 0.02 and (te - tw) <= 0.02:
+                raise
+            print(f"splitting tile {name} ({ts},{tw},{tn},{te}) after error: {e}", flush=True)
+            split_mark.write_text("1", encoding="utf-8")
+    tm = round((ts + tn) / 2, 5)
+    wm = round((tw + te) / 2, 5)
+    out = []
+    for a, b, c, d in ((ts, tw, tm, wm), (ts, wm, tm, te), (tm, tw, tn, wm), (tm, wm, tn, te)):
+        sub = f"b_{a:.4f}_{b:.4f}_{c:.4f}_{d:.4f}"
+        out.extend(fetch_buildings_tile(a, b, c, d, sub))
+    return out
+
+
+def tiles_of(bbox, step=0.15):
+    """Split large city bboxes into cached Overpass tiles so building queries do not time out."""
+    s, w, n, e = bbox
+    if (n - s) <= step and (e - w) <= step:
+        return [(bbox, "")]
+    tiles = []
+    lat, iy = s, 0
+    while lat < n - 1e-9:
+        lat2 = min(n, round(lat + step, 4))
+        lng, ix = w, 0
+        while lng < e - 1e-9:
+            lng2 = min(e, round(lng + step, 4))
+            tiles.append(((lat, lng, lat2, lng2), f"_{iy}_{ix}"))
+            lng, ix = lng2, ix + 1
+        lat, iy = lat2, iy + 1
+    return tiles
 
 
 def _pts(geom):
@@ -99,20 +146,24 @@ def main():
             feats.append({"type": "Feature", "properties": {"osm": f"{el['type']}/{el['id']}", "name": el["tags"]["name"]},
                           "geometry": {"type": "Polygon", "coordinates": [r]}})
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "osm_areas.geojson").write_text(json.dumps({"type": "FeatureCollection", "features": feats}))
+    (OUT / "osm_areas.geojson").write_text(json.dumps({"type": "FeatureCollection", "features": feats}), encoding="utf-8")
     print("areas", len(feats))
 
-    blds = overpass(f'[out:json][timeout:280];way["building"]{bb};out geom;', "buildings")
-    bf = []
-    for el in blds["elements"]:
-        if "geometry" not in el:
-            continue
-        r = _pts(el["geometry"])
-        if r[0] != r[-1]:
-            r.append(r[0])
-        bf.append({"type": "Feature", "properties": {"osm": el["id"], "h": height_of(el.get("tags", {}))},
-                   "geometry": {"type": "Polygon", "coordinates": [r]}})
-    (OUT / "osm_buildings.geojson").write_text(json.dumps({"type": "FeatureCollection", "features": bf}))
+    bf, seen_blds = [], set()
+    tiles = tiles_of(BBOX)
+    for idx, ((ts, tw, tn, te), suffix) in enumerate(tiles, 1):
+        print(f"buildings tile {idx}/{len(tiles)} ({ts},{tw},{tn},{te})", flush=True)
+        for blds in fetch_buildings_tile(ts, tw, tn, te, f"buildings{suffix}"):
+            for el in blds["elements"]:
+                if "geometry" not in el or el["id"] in seen_blds:
+                    continue
+                seen_blds.add(el["id"])
+                r = _pts(el["geometry"])
+                if r[0] != r[-1]:
+                    r.append(r[0])
+                bf.append({"type": "Feature", "properties": {"osm": el["id"], "h": height_of(el.get("tags", {}))},
+                           "geometry": {"type": "Polygon", "coordinates": [r]}})
+    (OUT / "osm_buildings.geojson").write_text(json.dumps({"type": "FeatureCollection", "features": bf}), encoding="utf-8")
     print("buildings", len(bf))
 
 
@@ -149,7 +200,7 @@ def fetch_pois():
         if c and k:
             out.append({"k": k, "name": el.get("tags", {}).get("name"), "lng": round(c["lon"], 5), "lat": round(c["lat"], 5)})
     OUT.mkdir(parents=True, exist_ok=True)
-    (OUT / "osm_pois.json").write_text(json.dumps(out))
+    (OUT / "osm_pois.json").write_text(json.dumps(out), encoding="utf-8")
     from collections import Counter
     print("pois", Counter(p["k"] for p in out))
 
