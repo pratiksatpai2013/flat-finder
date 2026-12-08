@@ -1,6 +1,6 @@
 {
   "name": "flatfinder",
-  "version": "0.1.0",
+  "version": "1.1.0",
   "description": "Find housing societies by the smallest bedroom you can live with. CLI for flat-finder.pages.dev",
   "type": "module",
   "bin": { "flatfinder": "cli/flatfinder.mjs" },
